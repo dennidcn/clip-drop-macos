@@ -63,14 +63,12 @@ make dmg            # Build Universal (arm64 + x86_64) .app and .dmg
 
 ### Releasing with Sparkle 2 updates
 
-1. Generate an EdDSA keypair once (stored in your macOS Keychain — back up the private key safely):
-   ```sh
-   .build/artifacts/sparkle/Sparkle/bin/generate_keys
-   ```
-2. Copy the printed `<SUPublicEDKey>` value, then build and publish a universal release (DMG + EdDSA-signed `appcast.xml`):
-   ```sh
-   scripts/release.sh --version 0.1.0 --build 1 --sparkle-key "<BASE64_ED25519_PUBLIC_KEY>" --publish
-   ```
+The release public key (`SUPublicEDKey`) is stored in `Resources/Info.plist.template` (matching the private key in your macOS Keychain generated via `.build/artifacts/sparkle/Sparkle/bin/generate_keys`).
+
+To build and publish a universal release (DMG + EdDSA-signed `appcast.xml`):
+```sh
+scripts/release.sh --version 0.1.0 --build 1 --publish
+```
 
 ## License
 
