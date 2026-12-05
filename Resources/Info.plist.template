@@ -37,6 +37,6 @@
     <key>SUFeedURL</key>
     <string>https://github.com/dennidcn/clip-drop-macos/releases/latest/download/appcast.xml</string>
     <key>SUPublicEDKey</key>
-    <string>__SPARKLE_PUBLIC_KEY__</string>
+    <string>w+GK4jVzEIQtfTb7Iz9JeVQ04dwvHRbsvuHW8C7rJ/4=</string>
 </dict>
 </plist>

@@ -77,8 +77,11 @@ swift "$ROOT_DIR/scripts/generate-icon.swift" "$APP_DIR/Contents/Resources/AppIc
 sed \
   -e "s|__VERSION__|$VERSION|g" \
   -e "s|__BUILD__|$BUILD|g" \
-  -e "s|__SPARKLE_PUBLIC_KEY__|$SPARKLE_PUBLIC_KEY|g" \
   "$ROOT_DIR/Resources/Info.plist.template" > "$APP_DIR/Contents/Info.plist"
+
+if [[ -n "$SPARKLE_PUBLIC_KEY" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :SUPublicEDKey $SPARKLE_PUBLIC_KEY" "$APP_DIR/Contents/Info.plist"
+fi
 
 # Sign bundle (ad-hoc by default for open-source local/unsigned releases).
 echo "==> Signing $APP_DIR (identity: $CODESIGN_IDENTITY)..."
