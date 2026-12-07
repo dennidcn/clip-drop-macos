@@ -1,8 +1,24 @@
-# ClipDrop for macOS
+<p align="center">
+  <img src="assets/icon.png" width="96" height="96" alt="ClipDrop app icon" />
+</p>
 
-Paste or drop a link, get the file. **ClipDrop** is a native Swift macOS menu bar app for saving posts from **X / Twitter**, **Instagram**, **TikTok**, and **YouTube** as video (**MP4**) or audio (**MP3**).
+<h1 align="center">ClipDrop for macOS</h1>
 
-Inspired by [ClipDrop for Windows](https://github.com/dennidcn/ClipDrop), reimagined from the ground up as a native macOS menu bar utility.
+<p align="center">
+  Paste or drop a link, get the file. A native Swift macOS menu bar app for saving posts from <strong>X / Twitter</strong>, <strong>Instagram</strong>, <strong>TikTok</strong>, and <strong>YouTube</strong> as video (<strong>MP4</strong>) or audio (<strong>MP3</strong>).
+</p>
+
+<p align="center">
+  Inspired by <a href="https://github.com/dennidcn/ClipDrop">ClipDrop for Windows</a>, reimagined from the ground up as a native macOS menu bar utility.
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.png" />
+    <img src="assets/hero-light.png" width="620" alt="ClipDrop menu bar popover showing an active download and recent MP4 and MP3 files" />
+  </picture>
+</p>
 
 ## Features
 
@@ -18,6 +34,18 @@ Inspired by [ClipDrop for Windows](https://github.com/dennidcn/ClipDrop), reimag
 - **Video quality choice:** **1080p (Compatible H.264)** by default, or **Best (up to 4K)** in Settings. MP3s are saved at V0 quality with embedded title/artist metadata and JPEG cover art.
 - **Zero-setup runtime tools:** Checks Homebrew / `PATH` first, otherwise automatically downloads SHA-256 verified macOS builds of **yt-dlp**, **ffmpeg / ffprobe**, and **Deno** into `~/Library/Application Support/ClipDrop/bin`.
 - **Hardened & contained:** Enforces `--ignore-config`, per-platform `--use-extractors` allowlists, JSON-escaped metadata parsing, canonical path containment checks, and POSIX process groups so pausing, stopping, or quitting cleanly stops `yt-dlp` and any child `ffmpeg`/`Deno` processes.
+
+## Settings
+
+Configure Launch at Login, a global shortcut, save location, default format, video quality, browser cookies, and automatic updates in native macOS Settings (**⌘,**):
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/settings-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/settings-light.png" />
+    <img src="assets/settings-light.png" width="620" alt="ClipDrop Settings window showing general options, download location, video quality, and browser sign-in" />
+  </picture>
+</p>
 
 ## Install
 
