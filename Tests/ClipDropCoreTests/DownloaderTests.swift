@@ -23,12 +23,23 @@ struct DownloaderTests {
 
         let ytMP3 = Downloader.buildArgs(platform: .youtube, format: .mp3, settings: settings1080, ffmpeg: tool, deno: tool)
         #expect(ytMP3.first == "--ignore-config")
+        #expect(ytMP3.contains("--no-plugin-dirs"))
         #expect(hasPair(ytMP3, "--use-extractors", "youtube"))
         #expect(hasPair(ytMP3, "--audio-format", "mp3"))
         #expect(hasPair(ytMP3, "--match-filter", "!is_live"))
         #expect(hasPair(ytMP3, "--ffmpeg-location", "/usr/local/bin/tool"))
         #expect(hasPair(ytMP3, "--js-runtimes", "deno:/usr/local/bin/tool"))
         #expect(hasPair(ytMP3, "--cookies-from-browser", "firefox"))
+
+        let ytNoCookies = Downloader.buildArgs(
+            platform: .youtube,
+            format: .mp3,
+            settings: settings1080,
+            ffmpeg: tool,
+            deno: tool,
+            useCookies: false
+        )
+        #expect(!ytNoCookies.contains("--cookies-from-browser"))
 
         let ttMP3 = Downloader.buildArgs(platform: .tiktok, format: .mp3, settings: settings1080, ffmpeg: tool, deno: tool)
         #expect(ttMP3.contains("--extract-audio"))
@@ -61,6 +72,10 @@ struct DownloaderTests {
         #expect(Downloader.decodePrintedValue(encoded) == "Hello CDFILE|/Applications/Calculator.app")
         #expect(Downloader.decodePrintedValue("null") == nil)
         #expect(Downloader.decodePrintedValue("NA") == nil)
+
+        // BiDi override characters (e.g. RLO U+202E) must be stripped so titles cannot visually spoof extensions.
+        let bidi = "\"Safe\u{202E}4pm.app\u{2066}\u{200F}\""
+        #expect(Downloader.decodePrintedValue(bidi) == "Safe4pm.app")
     }
 
     @Test func progressLineParsing() {
@@ -138,7 +153,7 @@ struct DownloaderTests {
             #expect(fm.fileExists(atPath: dir.appendingPathComponent(name).path), "\(name) should be kept")
         }
 
-        for name in ["Song [id].webm", "Song [id].temp.mp3", "Song [id].webp", "Song [id].mp3"] {
+        for name in ["Song [id].webm", "Song [id].temp.mp3", "Song [id].webp", "Song [id].mp3", "Song [id].mp4", "Song [id].pdf", "Song [id].txt"] {
             try Data("x".utf8).write(to: dir.appendingPathComponent(name))
         }
         Downloader.removePartialFiles(
@@ -147,7 +162,22 @@ struct DownloaderTests {
             downloadDir: dir.path
         )
         #expect(!fm.fileExists(atPath: dir.appendingPathComponent("Song [id].webm").path))
+        #expect(!fm.fileExists(atPath: dir.appendingPathComponent("Song [id].temp.mp3").path))
+        #expect(!fm.fileExists(atPath: dir.appendingPathComponent("Song [id].webp").path))
         #expect(fm.fileExists(atPath: dir.appendingPathComponent("Song [id].mp3").path))
+        // Unrelated user files and previously saved video sharing the same stem must never be deleted.
+        #expect(fm.fileExists(atPath: dir.appendingPathComponent("Song [id].mp4").path))
+        #expect(fm.fileExists(atPath: dir.appendingPathComponent("Song [id].pdf").path))
+        #expect(fm.fileExists(atPath: dir.appendingPathComponent("Song [id].txt").path))
+
+        // Symlinks matching a partial name must not be deleted or followed.
+        let outsideTarget = outside.appendingPathComponent("keep.txt")
+        try Data("keep".utf8).write(to: outsideTarget)
+        let symPart = dir.appendingPathComponent("youtube_user_abc.mp4.part")
+        try fm.createSymbolicLink(at: symPart, withDestinationURL: outsideTarget)
+        Downloader.removePartialFiles(destinations: [dest], format: .mp4, downloadDir: dir.path)
+        #expect(fm.fileExists(atPath: outsideTarget.path))
+        #expect((try? fm.destinationOfSymbolicLink(atPath: symPart.path)) != nil)
 
         let outsidePart = outside.appendingPathComponent("x.mp4.part")
         try Data("x".utf8).write(to: outsidePart)

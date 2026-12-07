@@ -325,9 +325,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     }
 
     @objc private func menuOpenFolder() {
-        let path = manager.settings.downloadDir
-        try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(URL(fileURLWithPath: path))
+        SafeFolderOpener.openDownloadFolder(at: manager.settings.downloadDir)
     }
 
     @objc private func menuOpenSettings() {

@@ -85,4 +85,20 @@ struct LinkParserTests {
         let tail = "\(padding) https://x.com/user/status/999"
         #expect(LinkParser.extract(from: tail).isEmpty)
     }
+
+    @Test func canonicalizeSingleValidatesStoredURLsAndHandlesPathologicalInput() {
+        #expect(LinkParser.canonicalizeSingle("https://x.com/i/status/12345", expectedPlatform: .twitter)?.url == "https://x.com/i/status/12345")
+        #expect(LinkParser.canonicalizeSingle("https://x.com/i/status/12345", expectedPlatform: .youtube) == nil)
+        #expect(LinkParser.canonicalizeSingle("https://evil.example/video.mp4") == nil)
+        #expect(LinkParser.canonicalizeSingle("file:///etc/passwd") == nil)
+        #expect(LinkParser.canonicalizeSingle("https://x.com/i/status/12345 extra") == nil)
+
+        // Overlong IDs are rejected.
+        let longID = String(repeating: "9", count: 80)
+        #expect(LinkParser.extract(from: "https://x.com/u/status/\(longID)").isEmpty)
+
+        // Pathological repeated YouTube query prefixes must execute in linear time.
+        let crafted = String(repeating: "https://youtube.com/watch?&", count: 800) + String(repeating: "&", count: 8000)
+        #expect(LinkParser.extract(from: crafted).isEmpty)
+    }
 }

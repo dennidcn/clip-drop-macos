@@ -24,7 +24,9 @@ final class ClipDropAppDelegate: NSObject, NSApplicationDelegate {
         setupMainMenu()
 
         manager = DownloadManager()
-        notifications = NotificationManager()
+        notifications = NotificationManager(downloadDirProvider: { [weak self] in
+            self?.manager.settings.downloadDir ?? AppSettings.defaultDownloadDir()
+        })
         updater = UpdaterManager()
         hotkeyManager = HotkeyManager()
 
@@ -58,6 +60,7 @@ final class ClipDropAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        hotkeyManager?.teardown()
         manager.stopAllForExit()
     }
 
@@ -127,5 +130,30 @@ final class ClipDropAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openSettingsFromMenu() {
         settingsWindow.show()
+    }
+}
+
+/// Safely reveals the configured download folder in Finder without ever launching `.app` bundles or scripts.
+enum SafeFolderOpener {
+    @MainActor
+    static func openDownloadFolder(at path: String) {
+        guard AppSettings.isValidDownloadDir(path) else { return }
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        if !fm.fileExists(atPath: path, isDirectory: &isDir) {
+            do {
+                try fm.createDirectory(atPath: path, withIntermediateDirectories: true)
+            } catch {
+                return
+            }
+        }
+        let resolved = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
+        guard fm.fileExists(atPath: resolved.path, isDirectory: &isDir),
+              isDir.boolValue,
+              !NSWorkspace.shared.isFilePackage(atPath: resolved.path)
+        else {
+            return
+        }
+        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: resolved.path)
     }
 }

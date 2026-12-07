@@ -426,9 +426,7 @@ struct PopoverView: View {
     }
 
     private func openDownloadFolder() {
-        let path = manager.settings.downloadDir
-        try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(URL(fileURLWithPath: path))
+        SafeFolderOpener.openDownloadFolder(at: manager.settings.downloadDir)
     }
 
     private func openJobFile(_ id: UInt64) {

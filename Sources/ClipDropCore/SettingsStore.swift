@@ -24,12 +24,10 @@ public struct SettingsStore: Sendable {
     public func save(_ settings: AppSettings) throws -> AppSettings {
         var validated = settings
         try validated.validate()
-        let dir = fileURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(validated)
-        try data.write(to: fileURL, options: .atomic)
+        try AppPaths.writePrivateFile(data, to: fileURL)
         return validated
     }
 }

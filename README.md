@@ -27,7 +27,7 @@ Requires **macOS 14 (Sonoma)** or later (Universal binary for Apple Silicon & In
 2. Drag **ClipDrop** into **Applications** and open it.
 
 > **"ClipDrop cannot be opened because the developer cannot be verified"?**
-> Public builds start ad-hoc signed without Apple notarization. Right-click **ClipDrop.app** in Applications and choose **Open** (or run `xattr -cr /Applications/ClipDrop.app` once in Terminal). Future updates delivered via Sparkle are still verified against ClipDrop's EdDSA release key.
+> Public builds are ad-hoc signed without Apple notarization. Open **System Settings → Privacy & Security** and click **Open Anyway** (or right-click **ClipDrop.app** in Applications and choose **Open** on macOS Sonoma; via Terminal you can remove just the quarantine flag with `xattr -d com.apple.quarantine /Applications/ClipDrop.app`). Future updates delivered via Sparkle are cryptographically verified against ClipDrop's EdDSA release key.
 
 ## Supported links
 
@@ -42,11 +42,11 @@ Playlists, channels, and live streams are intentionally skipped.
 
 ## Browser sign-in notes (macOS)
 
-Some Instagram posts require an active browser login. In **Settings → Browser Sign-in**, choose a browser:
+Some Instagram posts require an active browser login. ClipDrop always attempts downloads without cookies first and only falls back to browser cookies if a post requires sign-in. In **Settings → Browser Sign-in**, choose a browser:
 
-- **Firefox:** Works out of the box with no extra permissions.
-- **Chrome / Brave / Edge:** macOS will prompt once to allow Keychain access so `yt-dlp` can decrypt cookies.
-- **Safari:** Requires granting ClipDrop **Full Disk Access** in **System Settings → Privacy & Security → Full Disk Access**.
+- **Firefox (recommended):** Works out of the box with no extra macOS permissions or Keychain prompts.
+- **Chrome / Brave / Edge:** macOS will prompt once to allow Keychain access so `yt-dlp` can decrypt browser cookies.
+- **Safari:** Requires granting ClipDrop **Full Disk Access** in **System Settings → Privacy & Security → Full Disk Access**. Because open-source builds are ad-hoc signed, avoid granting Full Disk Access unless you specifically need Safari cookies—prefer **Firefox** instead.
 
 Leave this on **None** unless you need it.
 

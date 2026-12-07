@@ -6,10 +6,12 @@ import UserNotifications
 @MainActor
 final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
     private let isBundled: Bool
+    private let downloadDirProvider: @MainActor () -> String
 
-    override init() {
+    init(downloadDirProvider: @escaping @MainActor () -> String) {
         // UNUserNotificationCenter crashes if called from an unbundled CLI executable (`swift run`).
         self.isBundled = Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
+        self.downloadDirProvider = downloadDirProvider
         super.init()
         if isBundled {
             let center = UNUserNotificationCenter.current()
@@ -54,10 +56,10 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         if let path = response.notification.request.content.userInfo["filePath"] as? String {
-            let url = URL(fileURLWithPath: path)
             Task { @MainActor in
-                if FileManager.default.fileExists(atPath: url.path) {
-                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                let dir = self.downloadDirProvider()
+                if let validURL = try? Downloader.validateDownloadedFile(path, downloadDir: dir) {
+                    NSWorkspace.shared.activateFileViewerSelecting([validURL])
                 }
             }
         }

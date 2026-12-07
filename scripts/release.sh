@@ -14,6 +14,7 @@ VERSION=""
 BUILD="1"
 SPARKLE_PUBLIC_KEY="${SPARKLE_PUBLIC_KEY:-}"
 PUBLISH=false
+ALLOW_UNSIGNED=false
 NOTES_FILE=""
 
 while [[ $# -gt 0 ]]; do
@@ -23,12 +24,25 @@ while [[ $# -gt 0 ]]; do
     --sparkle-key) SPARKLE_PUBLIC_KEY="$2"; shift 2 ;;
     --notes-file) NOTES_FILE="$2"; shift 2 ;;
     --publish) PUBLISH=true; shift ;;
+    --allow-unsigned) ALLOW_UNSIGNED=true; shift ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
 
 if [[ -z "$VERSION" ]]; then
-  echo "Usage: scripts/release.sh --version <x.y.z> [--build <n>] [--sparkle-key <base64>] [--notes-file <md>] [--publish]" >&2
+  echo "Usage: scripts/release.sh --version <x.y.z> [--build <n>] [--sparkle-key <base64>] [--notes-file <md>] [--publish] [--allow-unsigned]" >&2
+  exit 1
+fi
+if [[ ! "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,3}(-[A-Za-z0-9.-]+)?$ ]]; then
+  echo "Error: invalid VERSION '$VERSION' (expected semver like 0.1.0)" >&2
+  exit 1
+fi
+if [[ ! "$BUILD" =~ ^[0-9]+$ ]]; then
+  echo "Error: invalid BUILD '$BUILD' (expected positive integer)" >&2
+  exit 1
+fi
+if [[ "$PUBLISH" == true && "$ALLOW_UNSIGNED" == true ]]; then
+  echo "Error: refusing to publish an unsigned Sparkle appcast (--publish cannot be combined with --allow-unsigned)." >&2
   exit 1
 fi
 
@@ -53,6 +67,15 @@ if [[ -n "$SIGN_UPDATE" ]]; then
   SIG_OUT="$("$SIGN_UPDATE" "$DMG_PATH")"
   # sign_update prints: sparkle:edSignature="..." length="..."
   ED_SIG_ATTR="$(echo "$SIG_OUT" | sed -n 's/.*\(sparkle:edSignature="[^"]*"\).*/\1/p')"
+fi
+
+if [[ -z "$ED_SIG_ATTR" ]]; then
+  if [[ "$ALLOW_UNSIGNED" == true ]]; then
+    echo "Warning: writing unsigned appcast.xml (--allow-unsigned was set)." >&2
+  else
+    echo "Error: Sparkle EdDSA signature was not generated (sign_update missing or failed). Pass --allow-unsigned only for local dry-runs." >&2
+    exit 1
+  fi
 fi
 
 APPCAST_PATH="$ROOT_DIR/dist/appcast.xml"

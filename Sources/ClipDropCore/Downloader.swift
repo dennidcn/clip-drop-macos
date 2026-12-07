@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum DownloadEvent: Equatable, Sendable {
@@ -48,6 +49,14 @@ public final class DownloadStopper: @unchecked Sendable {
 }
 
 public enum Downloader {
+    /// Maximum UTF-8 bytes buffered for a single stdout/stderr line from yt-dlp.
+    public static let maxLineBytes = 64 * 1024
+    /// Maximum error lines retained per download invocation.
+    private static let maxStoredErrors = 50
+
+    private static let thumbnailExtensions: Set<String> = ["webp", "jpg", "jpeg", "png", "avif"]
+    private static let formatStreamPrefixRegex = try! NSRegularExpression(pattern: #"^f\d+\."#, options: [.caseInsensitive])
+
     /// Builds the exact yt-dlp arguments (everything before `-- <url>`).
     public static func buildArgs(
         platform: Platform,
@@ -55,11 +64,13 @@ public enum Downloader {
         settings: AppSettings,
         ffmpeg: URL?,
         deno: URL?,
-        resuming: Bool = false
+        resuming: Bool = false,
+        useCookies: Bool = true
     ) -> [String] {
         var args: [String] = [
-            // Never read yt-dlp config files so a stray yt-dlp.conf can't alter extractors or add --exec.
+            // Never read yt-dlp config files or external plugin directories so stray files can't add --exec or run code.
             "--ignore-config",
+            "--no-plugin-dirs",
             "--newline",
             "--progress",
             "--no-simulate",
@@ -128,11 +139,24 @@ public enum Downloader {
             args += ["-f", "b[ext=mp4]/b"]
         }
 
-        if let browser = settings.cookiesBrowser.ytDlpValue {
+        if useCookies, let browser = settings.cookiesBrowser.ytDlpValue {
             args += ["--cookies-from-browser", browser]
         }
 
         return args
+    }
+
+    private static func isBiDiOrFormatControl(_ scalar: UnicodeScalar) -> Bool {
+        switch scalar.value {
+        case 0x061C,            // Arabic Letter Mark
+             0x200E, 0x200F,    // LRM, RLM
+             0x202A...0x202E,   // LRE, RLE, PDF, LRO, RLO
+             0x2066...0x2069,   // LRI, RLI, FSI, PDI
+             0xFEFF:            // BOM / ZWNBSP
+            return true
+        default:
+            return false
+        }
     }
 
     public static func decodePrintedValue(_ raw: String) -> String? {
@@ -148,12 +172,20 @@ public enum Downloader {
         } else {
             decoded = trimmed
         }
-        let cleaned = String(decoded.unicodeScalars.map { scalar -> Character in
-            if scalar == "\n" || scalar == "\r" || CharacterSet.controlCharacters.contains(scalar) {
-                return " "
+        var scalars: [UnicodeScalar] = []
+        scalars.reserveCapacity(decoded.unicodeScalars.count)
+        for scalar in decoded.unicodeScalars {
+            if isBiDiOrFormatControl(scalar) {
+                continue
             }
-            return Character(scalar)
-        }).trimmingCharacters(in: .whitespacesAndNewlines)
+            if scalar == "\n" || scalar == "\r" || CharacterSet.controlCharacters.contains(scalar) {
+                scalars.append(" ")
+            } else {
+                scalars.append(scalar)
+            }
+        }
+        let cleaned = String(String.UnicodeScalarView(scalars))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         return cleaned.isEmpty ? nil : cleaned
     }
 
@@ -205,6 +237,12 @@ public enum Downloader {
             throw ClipDropError.fileValidationFailed("Refusing to access file outside the configured download folder.")
         }
 
+        // Confirm via lstat that the canonical target is a regular file (reject FIFOs, sockets, devices).
+        var st = stat()
+        guard lstat(canonFile.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            throw ClipDropError.fileValidationFailed("Target path is not a regular file.")
+        }
+
         let ext = canonFile.pathExtension.lowercased()
         guard !ext.isEmpty else {
             throw ClipDropError.fileValidationFailed("Downloaded file has no file extension.")
@@ -215,7 +253,48 @@ public enum Downloader {
         return canonFile
     }
 
-    /// Deletes partial/temp files left behind by a stopped download while preserving finished media files.
+    /// Applies macOS quarantine metadata (`com.apple.quarantine`) to a newly downloaded media file (best-effort).
+    public static func applyQuarantineAttribute(to url: URL) {
+        let timestamp = String(format: "%08x", UInt32(max(0, Int(Date().timeIntervalSince1970))))
+        let value = "0081;\(timestamp);ClipDrop;"
+        let bytes = Array(value.utf8)
+        _ = setxattr(url.path, "com.apple.quarantine", bytes, bytes.count, 0, 0)
+    }
+
+    /// Returns true only for known `yt-dlp` partial/intermediate filenames matching `stem`.
+    /// Uses an explicit allowlist so unrelated user files in a shared download directory are never deleted.
+    private static func isAllowedPartialFile(
+        name: String,
+        stem: String,
+        destFileName: String,
+        finishedExts: Set<String>
+    ) -> Bool {
+        guard name.hasPrefix(stem + ".") else { return false }
+        let rest = String(name.dropFirst(stem.count + 1)).lowercased()
+        guard !rest.isEmpty, !finishedExts.contains(rest) else { return false }
+
+        // Exact intermediate target reported by yt-dlp (e.g. `Song [id].webm` before MP3 conversion).
+        if name == destFileName {
+            return true
+        }
+        if rest == "part" || rest.hasSuffix(".part") || rest.hasSuffix(".ytdl") || rest.contains(".part-frag") {
+            return true
+        }
+        if rest.hasPrefix("temp.") {
+            return true
+        }
+        let nsRest = rest as NSString
+        if formatStreamPrefixRegex.firstMatch(in: rest, options: [], range: NSRange(location: 0, length: nsRest.length)) != nil {
+            return true
+        }
+        if thumbnailExtensions.contains(rest) {
+            return true
+        }
+        return false
+    }
+
+    /// Deletes partial/temp files left behind by a stopped download while preserving finished media
+    /// and any unrelated files in `downloadDir`.
     public static func removePartialFiles(destinations: [String], format: DownloadFormat, downloadDir: String) {
         let fm = FileManager.default
         let finishedExts = format.finishedExtensions
@@ -223,22 +302,33 @@ public enum Downloader {
         let dirPrefix = canonDir.path.hasSuffix("/") ? canonDir.path : canonDir.path + "/"
 
         var doomed: [URL] = []
+        var seenPaths: Set<String> = []
         for dest in destinations {
             let destURL = URL(fileURLWithPath: dest)
             let parent = destURL.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+            let destFileName = destURL.lastPathComponent
             let stem = destURL.deletingPathExtension().lastPathComponent
-            guard !stem.isEmpty else { continue }
+            guard !stem.isEmpty, stem != ".", stem != ".." else { continue }
             guard parent.path == canonDir.path || parent.path.hasPrefix(dirPrefix) else { continue }
-            guard let entries = try? fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: [.isRegularFileKey]) else {
+            guard let entries = try? fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) else {
                 continue
             }
             for entry in entries {
                 let name = entry.lastPathComponent
-                guard name.hasPrefix(stem + ".") else { continue }
-                let rest = String(name.dropFirst(stem.count + 1)).lowercased()
-                let isFinished = finishedExts.contains(rest)
-                let isFile = (try? entry.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? false
-                if !isFinished && isFile {
+                guard isAllowedPartialFile(
+                    name: name,
+                    stem: stem,
+                    destFileName: destFileName,
+                    finishedExts: finishedExts
+                ) else {
+                    continue
+                }
+                // Verify via lstat that entry is a regular file (never follow/delete symlinks or directories).
+                var st = stat()
+                guard lstat(entry.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+                    continue
+                }
+                if seenPaths.insert(entry.path).inserted {
                     doomed.append(entry)
                 }
             }
@@ -270,11 +360,16 @@ public enum Downloader {
         ffmpeg: URL?,
         deno: URL?,
         resuming: Bool = false,
+        useCookies: Bool = true,
         stopper: DownloadStopper,
         onEvent: @escaping @Sendable (DownloadEvent) -> Void
     ) throws -> [String] {
         var validated = settings
         try validated.validate()
+
+        guard let canonicalLink = LinkParser.canonicalizeSingle(url, expectedPlatform: platform) else {
+            throw ClipDropError.noSupportedLink
+        }
 
         if format.needsFFmpeg(for: platform) && ffmpeg == nil {
             let msg = format == .mp3
@@ -288,8 +383,16 @@ public enum Downloader {
             withIntermediateDirectories: true
         )
 
-        var args = buildArgs(platform: platform, format: format, settings: validated, ffmpeg: ffmpeg, deno: deno, resuming: resuming)
-        args += ["--", url]
+        var args = buildArgs(
+            platform: platform,
+            format: format,
+            settings: validated,
+            ffmpeg: ffmpeg,
+            deno: deno,
+            resuming: resuming,
+            useCookies: useCookies
+        )
+        args += ["--", canonicalLink.url]
 
         if stopper.isStopped {
             throw ClipDropError.stopped
@@ -303,9 +406,33 @@ public enum Downloader {
             ? "Nothing was saved. If this is a live stream, try again once it has ended."
             : "No video was found in this post. If it's a live stream, try again once it has ended."
 
-        let outputLock = NSLock()
-        var files: [String] = []
-        var errors: [String] = []
+        final class OutputCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var files: [String] = []
+            private var errors: [String] = []
+
+            func appendFile(_ path: String) {
+                lock.lock()
+                files.append(path)
+                lock.unlock()
+            }
+
+            func appendError(_ msg: String) {
+                lock.lock()
+                if errors.count < Downloader.maxStoredErrors {
+                    errors.append(msg)
+                }
+                lock.unlock()
+            }
+
+            func snapshot() -> (files: [String], errors: [String]) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (files, errors)
+            }
+        }
+
+        let output = OutputCollector()
         let downloadDir = validated.downloadDir
 
         let group = DispatchGroup()
@@ -329,14 +456,11 @@ public enum Downloader {
                     if let rawFile = decodePrintedValue(String(line.dropFirst("CDFILE|".count))) {
                         do {
                             let validURL = try validateDownloadedFile(rawFile, downloadDir: downloadDir)
-                            outputLock.lock()
-                            files.append(validURL.path)
-                            outputLock.unlock()
+                            applyQuarantineAttribute(to: validURL)
+                            output.appendFile(validURL.path)
                             onEvent(.file(validURL.path))
                         } catch {
-                            outputLock.lock()
-                            errors.append(error.localizedDescription)
-                            outputLock.unlock()
+                            output.appendError(error.localizedDescription)
                         }
                     }
                 }
@@ -349,9 +473,7 @@ public enum Downloader {
             readLines(fd: proc.stderrFD) { line in
                 if line.hasPrefix("ERROR: ") {
                     let msg = String(line.dropFirst("ERROR: ".count))
-                    outputLock.lock()
-                    errors.append(msg)
-                    outputLock.unlock()
+                    output.appendError(msg)
                 } else {
                     // In quiet mode (implied by --print), yt-dlp writes progress lines to stderr.
                     let (_, event) = parseProgressLine(line)
@@ -362,6 +484,7 @@ public enum Downloader {
 
         group.wait()
         let exitCode = proc.waitUntilExit()
+        let (files, errors) = output.snapshot()
 
         if stopper.isStopped && (exitCode != 0 || files.isEmpty) {
             throw ClipDropError.stopped
@@ -384,19 +507,38 @@ public enum Downloader {
     private static func readLines(fd: Int32, onLine: (String) -> Void) {
         defer { close(fd) }
         var buffer = Data()
+        var droppingOversizedLine = false
         var chunk = [UInt8](repeating: 0, count: 4096)
+
         while true {
             let n = Darwin.read(fd, &chunk, chunk.count)
             if n > 0 {
-                buffer.append(contentsOf: chunk[0..<n])
-                while let nlIndex = buffer.firstIndex(of: 0x0A) {
-                    let lineData = buffer[buffer.startIndex..<nlIndex]
-                    buffer.removeSubrange(buffer.startIndex...nlIndex)
-                    if let str = String(data: lineData, encoding: .utf8) {
-                        onLine(str.trimmingCharacters(in: CharacterSet(charactersIn: "\r")))
+                var slice = chunk[0..<n]
+                while !slice.isEmpty {
+                    if droppingOversizedLine {
+                        if let nlOffset = slice.firstIndex(of: 0x0A) {
+                            droppingOversizedLine = false
+                            slice = slice[slice.index(after: nlOffset)...]
+                        } else {
+                            break
+                        }
+                    } else if let nlOffset = slice.firstIndex(of: 0x0A) {
+                        let remaining = maxLineBytes - buffer.count
+                        let seg = slice[slice.startIndex..<nlOffset]
+                        if seg.count <= remaining {
+                            buffer.append(contentsOf: seg)
+                            emitLine(buffer, onLine: onLine)
+                        }
+                        buffer.removeAll(keepingCapacity: true)
+                        slice = slice[slice.index(after: nlOffset)...]
                     } else {
-                        let lossy = String(decoding: lineData, as: UTF8.self)
-                        onLine(lossy.trimmingCharacters(in: CharacterSet(charactersIn: "\r")))
+                        if buffer.count + slice.count > maxLineBytes {
+                            buffer.removeAll(keepingCapacity: true)
+                            droppingOversizedLine = true
+                        } else {
+                            buffer.append(contentsOf: slice)
+                        }
+                        break
                     }
                 }
             } else if n == 0 {
@@ -407,12 +549,21 @@ public enum Downloader {
                 break
             }
         }
-        if !buffer.isEmpty {
+        if !droppingOversizedLine && !buffer.isEmpty {
             let line = String(decoding: buffer, as: UTF8.self)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
             if !line.isEmpty {
                 onLine(line)
             }
+        }
+    }
+
+    private static func emitLine(_ data: Data, onLine: (String) -> Void) {
+        if let str = String(data: data, encoding: .utf8) {
+            onLine(str.trimmingCharacters(in: CharacterSet(charactersIn: "\r")))
+        } else {
+            let lossy = String(decoding: data, as: UTF8.self)
+            onLine(lossy.trimmingCharacters(in: CharacterSet(charactersIn: "\r")))
         }
     }
 }

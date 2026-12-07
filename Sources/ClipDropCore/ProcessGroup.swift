@@ -24,20 +24,23 @@ public final class ProcessGroupRegistry: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Sends SIGTERM then SIGKILL to every tracked process group.
+    /// Sends SIGTERM then SIGKILL to every tracked process group while holding the registry lock
+    /// around each `kill` call so a concurrently exiting process cannot be reaped and recycled mid-signal.
     public func killAll() {
         lock.lock()
-        let pgids = Array(activePGIDs)
-        lock.unlock()
-
-        for pgid in pgids {
+        let hadActive = !activePGIDs.isEmpty
+        for pgid in activePGIDs {
             Darwin.kill(-pgid, SIGTERM)
         }
-        if !pgids.isEmpty {
+        lock.unlock()
+
+        if hadActive {
             usleep(150_000)
-            for pgid in pgids {
+            lock.lock()
+            for pgid in activePGIDs {
                 Darwin.kill(-pgid, SIGKILL)
             }
+            lock.unlock()
         }
     }
 }
@@ -52,11 +55,46 @@ public final class ContainedProcess: @unchecked Sendable {
     private var terminated = false
     private var waited = false
 
+    private static let allowedInheritedEnvKeys: Set<String> = [
+        "HOME",
+        "TMPDIR",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+    ]
+
     private init(pid: pid_t, stdoutFD: Int32, stderrFD: Int32) {
         self.pid = pid
         self.stdoutFD = stdoutFD
         self.stderrFD = stderrFD
         ProcessGroupRegistry.shared.register(pid)
+    }
+
+    /// Builds a minimal allowlisted environment for child processes (`yt-dlp`, `ffmpeg`, `deno`, `unzip`),
+    /// stripping potentially hazardous variables such as `PYTHONPATH`, `PYTHONSTARTUP`, `DYLD_*`,
+    /// `XDG_CONFIG_HOME`, proxy overrides, and custom CA bundles.
+    public static func sanitizedEnvironment(
+        base: [String: String] = ProcessInfo.processInfo.environment,
+        overrides: [String: String]? = nil
+    ) -> [String: String] {
+        var env: [String: String] = [:]
+        for key in allowedInheritedEnvKeys {
+            if let value = base[key], !value.isEmpty {
+                env[key] = value
+            }
+        }
+        env["PATH"] = "/usr/bin:/bin"
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONNOUSERSITE"] = "1"
+        if let overrides {
+            for (k, v) in overrides {
+                env[k] = v
+            }
+        }
+        return env
     }
 
     /// Spawns `executable` with `arguments` in a new process group (`POSIX_SPAWN_SETPGROUP`),
@@ -110,14 +148,7 @@ public final class ContainedProcess: @unchecked Sendable {
             for ptr in argv where ptr != nil { free(ptr) }
         }
 
-        var envDict = ProcessInfo.processInfo.environment
-        envDict["PYTHONIOENCODING"] = "utf-8"
-        envDict["PYTHONUTF8"] = "1"
-        if let environment {
-            for (k, v) in environment {
-                envDict[k] = v
-            }
-        }
+        let envDict = sanitizedEnvironment(overrides: environment)
         var envp: [UnsafeMutablePointer<CChar>?] = envDict.map { strdup("\($0.key)=\($0.value)") }
         envp.append(nil)
         defer {
@@ -144,30 +175,49 @@ public final class ContainedProcess: @unchecked Sendable {
     /// Terminates the entire process group (yt-dlp and any child ffmpeg/Deno processes).
     public func terminateGroup() {
         lock.lock()
-        let alreadyWaited = waited
         terminated = true
+        let shouldSignal = !waited
+        if shouldSignal {
+            // Negative PID signals the entire process group while `lock` prevents reaping/PID reuse.
+            Darwin.kill(-pid, SIGTERM)
+        }
         lock.unlock()
 
-        guard !alreadyWaited else { return }
-        // Negative PID signals the entire process group.
-        Darwin.kill(-pid, SIGTERM)
+        guard shouldSignal else { return }
 
         // Escalate to SIGKILL shortly after if the process group hasn't exited.
         let targetPGID = pid
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.4) { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            let done = self.waited
-            self.lock.unlock()
-            if !done {
+            if !self.waited {
                 Darwin.kill(-targetPGID, SIGKILL)
             }
+            self.lock.unlock()
         }
     }
 
     /// Blocks until the child process exits, then cleans up any lingering processes in its group.
     /// Returns the exit code (0 on success, or negative signal number if signaled).
     public func waitUntilExit() -> Int32 {
+        // Wait for exit without reaping first (WNOWAIT) so the OS cannot recycle `pid` before
+        // we mark `waited = true`, sweep grandchildren, and unregister from ProcessGroupRegistry.
+        var siginfo = siginfo_t()
+        while true {
+            let r = waitid(P_PID, id_t(pid), &siginfo, WEXITED | WNOWAIT)
+            if r == -1 && errno == EINTR {
+                continue
+            }
+            break
+        }
+
+        lock.lock()
+        waited = true
+        // Ensure no background child spawned by yt-dlp lingers in the process group.
+        Darwin.kill(-pid, SIGKILL)
+        ProcessGroupRegistry.shared.unregister(pid)
+        lock.unlock()
+
         var status: Int32 = 0
         while true {
             let result = waitpid(pid, &status, 0)
@@ -176,14 +226,6 @@ public final class ContainedProcess: @unchecked Sendable {
             }
             break
         }
-
-        lock.lock()
-        waited = true
-        lock.unlock()
-
-        // Ensure no background child spawned by yt-dlp lingers in the process group.
-        Darwin.kill(-pid, SIGKILL)
-        ProcessGroupRegistry.shared.unregister(pid)
 
         // WIFEXITED: (status & 0x7f) == 0 -> exit code is (status >> 8) & 0xff
         let signalBits = status & 0x7f

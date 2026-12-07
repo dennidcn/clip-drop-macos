@@ -139,11 +139,11 @@ public enum BrowserCookieSource: String, Codable, CaseIterable, Sendable, Hashab
         case .none:
             return "Leave on None unless a post requires sign-in (such as some Instagram reels)."
         case .firefox:
-            return "Firefox works most reliably on macOS with no extra permissions."
+            return "Recommended: works on macOS with no extra permissions. Cookies are only used if a post requires sign-in."
         case .chrome, .brave, .edge:
-            return "macOS will prompt once to allow Keychain access to decrypt browser cookies."
+            return "macOS will prompt once to allow Keychain access to decrypt cookies (only used if a post requires sign-in)."
         case .safari:
-            return "Requires granting ClipDrop Full Disk Access in System Settings > Privacy & Security."
+            return "Requires Full Disk Access in System Settings. On ad-hoc signed builds, prefer Firefox instead unless you specifically need Safari."
         }
     }
 }
@@ -227,7 +227,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
 
     public static func isValidDownloadDir(_ dir: String) -> Bool {
         let trimmed = dir.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty || trimmed.contains("\0") {
+        if trimmed.isEmpty || trimmed.contains("\0") || trimmed.contains("\n") || trimmed.contains("\r") {
+            return false
+        }
+        if trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) {
             return false
         }
         if trimmed.hasPrefix("\\\\") || trimmed.hasPrefix("//") {
@@ -383,5 +386,20 @@ public enum AppPaths {
 
     public static func historyFile() -> URL {
         appSupportDirectory().appendingPathComponent("history.json")
+    }
+
+    /// Creates `dir` (if missing) and restricts its permissions to `0700` (owner-only).
+    public static func ensurePrivateDirectory(_ dir: URL) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+    }
+
+    /// Atomically writes `data` to `url` inside a `0700` parent directory and sets file mode to `0600`.
+    public static func writePrivateFile(_ data: Data, to url: URL) throws {
+        let fm = FileManager.default
+        try ensurePrivateDirectory(url.deletingLastPathComponent())
+        try data.write(to: url, options: .atomic)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 }

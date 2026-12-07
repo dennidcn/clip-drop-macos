@@ -11,7 +11,15 @@ public enum LinkParser {
     private struct PatternRule {
         let platform: Platform
         let regex: NSRegularExpression
-        let canonicalize: ([String]) -> String
+        let canonicalize: ([String]) -> String?
+    }
+
+    private static let youtubeIDRegex = try! NSRegularExpression(pattern: #"^[A-Za-z0-9_-]{11}$"#)
+
+    private static func isValidYouTubeID(_ id: String) -> Bool {
+        let ns = id as NSString
+        guard ns.length == 11 else { return false }
+        return youtubeIDRegex.firstMatch(in: id, options: [], range: NSRange(location: 0, length: ns.length)) != nil
     }
 
     private static let rules: [PatternRule] = {
@@ -23,13 +31,13 @@ public enum LinkParser {
             // X / Twitter (including fxtwitter, vxtwitter, fixupx, fixvx mirrors)
             PatternRule(
                 platform: .twitter,
-                regex: compile(#"https?://(?:www\.|mobile\.)?(?:twitter|x|fxtwitter|vxtwitter|fixupx|fixvx)\.com/(?:[a-z0-9_]{1,15}|i(?:/web)?)/status(?:es)?/(\d+)"#),
+                regex: compile(#"https?://(?:www\.|mobile\.)?(?:twitter|x|fxtwitter|vxtwitter|fixupx|fixvx)\.com/(?:[a-z0-9_]{1,15}|i(?:/web)?)/status(?:es)?/(\d{1,25})(?:\D|$)"#),
                 canonicalize: { groups in "https://x.com/i/status/\(groups[1])" }
             ),
             // Instagram (p, reel, reels, tv)
             PatternRule(
                 platform: .instagram,
-                regex: compile(#"https?://(?:www\.)?instagram\.com/(?:[a-z0-9_.]+/)?(p|reels?|tv)/([a-z0-9_-]+)"#),
+                regex: compile(#"https?://(?:www\.)?instagram\.com/(?:[a-z0-9_.]{1,64}/)?(p|reels?|tv)/([a-z0-9_-]{1,64})(?:[^a-z0-9_-]|$)"#),
                 canonicalize: { groups in
                     let rawKind = groups[1].lowercased()
                     let kind: String
@@ -44,26 +52,35 @@ public enum LinkParser {
             // TikTok full video URL
             PatternRule(
                 platform: .tiktok,
-                regex: compile(#"https?://(?:www\.|m\.)?tiktok\.com/@([a-z0-9_.-]{1,64})/video/(\d+)"#),
+                regex: compile(#"https?://(?:www\.|m\.)?tiktok\.com/@([a-z0-9_.-]{1,64})/video/(\d{1,25})(?:\D|$)"#),
                 canonicalize: { groups in "https://www.tiktok.com/@\(groups[1])/video/\(groups[2])" }
             ),
             // TikTok vm/vt short links
             PatternRule(
                 platform: .tiktok,
-                regex: compile(#"https?://(?:vm|vt)\.tiktok\.com/([a-z0-9_-]+)"#),
+                regex: compile(#"https?://(?:vm|vt)\.tiktok\.com/([a-z0-9_-]{1,64})(?:[^a-z0-9_-]|$)"#),
                 canonicalize: { groups in "https://vm.tiktok.com/\(groups[1])/" }
             ),
             // TikTok /t/ short links
             PatternRule(
                 platform: .tiktok,
-                regex: compile(#"https?://(?:www\.)?tiktok\.com/t/([a-z0-9_-]+)"#),
+                regex: compile(#"https?://(?:www\.)?tiktok\.com/t/([a-z0-9_-]{1,64})(?:[^a-z0-9_-]|$)"#),
                 canonicalize: { groups in "https://www.tiktok.com/t/\(groups[1])/" }
             ),
-            // YouTube watch URL (exactly 11-char video ID)
+            // YouTube watch URL: linear scan followed by URLComponents query parsing (avoids regex backtracking).
             PatternRule(
                 platform: .youtube,
-                regex: compile(#"https?://(?:www\.|m\.|music\.)?youtube\.com/watch\?(?:[^\s#]*?&)?v=([a-z0-9_-]{11})(?:[^a-z0-9_-]|$)"#),
-                canonicalize: { groups in "https://www.youtube.com/watch?v=\(groups[1])" }
+                regex: compile(#"https?://(?:www\.|m\.|music\.)?youtube\.com/watch\?[^\s#]+"#),
+                canonicalize: { groups in
+                    guard let components = URLComponents(string: groups[0]),
+                          let queryItems = components.queryItems,
+                          let videoID = queryItems.first(where: { $0.name.lowercased() == "v" })?.value,
+                          isValidYouTubeID(videoID)
+                    else {
+                        return nil
+                    }
+                    return "https://www.youtube.com/watch?v=\(videoID)"
+                }
             ),
             // YouTube shorts / live / embed
             PatternRule(
@@ -91,6 +108,30 @@ public enum LinkParser {
         return String(string[..<idx])
     }
 
+    /// Validates that `rawURL` is a single supported link (optionally matching `expectedPlatform`)
+    /// and returns its canonicalized `ExtractedLink`, rejecting tampered or unsupported URLs.
+    public static func canonicalizeSingle(_ rawURL: String, expectedPlatform: Platform? = nil) -> ExtractedLink? {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains(where: { $0.isWhitespace }),
+              let link = extract(from: trimmed).first,
+              link.url == trimmed || extract(from: link.url).first == link
+        else {
+            return nil
+        }
+        if let expectedPlatform, link.platform != expectedPlatform {
+            return nil
+        }
+        // Ensure the entire trimmed string is a valid URL with no surrounding garbage.
+        guard let parsed = URL(string: trimmed),
+              let scheme = parsed.scheme?.lowercased(),
+              scheme == "https" || scheme == "http"
+        else {
+            return nil
+        }
+        return link
+    }
+
     /// Returns supported links in `text` (up to `maxLinksPerExtract`), in order of appearance, without duplicates.
     public static func extract(from text: String) -> [ExtractedLink] {
         let bounded = truncateUTF8(text, maxBytes: maxExtractBytes)
@@ -112,8 +153,9 @@ public enum LinkParser {
                         groups.append("")
                     }
                 }
-                let canonical = rule.canonicalize(groups)
-                matches.append((match.range.location, ExtractedLink(platform: rule.platform, url: canonical)))
+                if let canonical = rule.canonicalize(groups) {
+                    matches.append((match.range.location, ExtractedLink(platform: rule.platform, url: canonical)))
+                }
             }
         }
 

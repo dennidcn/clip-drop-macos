@@ -54,6 +54,16 @@ public final class HotkeyManager {
         }
     }
 
+    /// Explicitly removes the Carbon event handler on the main actor before app shutdown.
+    public func teardown() {
+        unregister()
+        if let eventHandlerRef {
+            RemoveEventHandler(eventHandlerRef)
+            self.eventHandlerRef = nil
+        }
+        onTrigger = nil
+    }
+
     private func installHandler() {
         var eventType = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),

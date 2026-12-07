@@ -126,6 +126,7 @@ public final class DownloadManager {
 
     private let settingsStore: SettingsStore
     private let historyStore: HistoryStore
+    private let historyWriteQueue = DispatchQueue(label: "com.dennidcn.clipdrop.history-persist", qos: .utility)
     private let limiter = DownloadLimiter(maxConcurrent: maxConcurrentDownloads)
     private var toolManager: ToolManager!
 
@@ -141,8 +142,9 @@ public final class DownloadManager {
     ) {
         self.settingsStore = settingsStore
         self.historyStore = historyStore
-        self.settings = settingsStore.load()
-        self.jobs = historyStore.load()
+        let loadedSettings = settingsStore.load()
+        self.settings = loadedSettings
+        self.jobs = historyStore.load(downloadDir: loadedSettings.downloadDir)
         self.nextID = (self.jobs.map(\.id).max() ?? 0) + 1
 
         self.toolManager = ToolManager(binDirectory: binDirectory) { [weak self] newStatus in
@@ -190,7 +192,11 @@ public final class DownloadManager {
             control.stopper.stop()
         }
         ProcessGroupRegistry.shared.killAll()
-        persistHistory()
+        let snapshot = jobs
+        let store = historyStore
+        historyWriteQueue.sync {
+            store.save(snapshot)
+        }
     }
 
     // MARK: - Settings
@@ -263,6 +269,9 @@ public final class DownloadManager {
     @discardableResult
     public func startJob(id: UInt64) -> Job? {
         guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return nil }
+        guard LinkParser.canonicalizeSingle(jobs[idx].url, expectedPlatform: jobs[idx].platform) != nil else {
+            return nil
+        }
         let resuming: Bool
         switch jobs[idx].status {
         case .downloading:
@@ -420,6 +429,44 @@ public final class DownloadManager {
                 }
                 let throttle = ProgressThrottle()
 
+                let onEvent: @Sendable (DownloadEvent) -> Void = { [weak self] event in
+                    switch event {
+                    case .progress(let downloaded, let total, let speed):
+                        guard throttle.shouldEmit() else { return }
+
+                        Task { @MainActor [weak self] in
+                            self?.applyProgress(id: id, downloaded: downloaded, total: total, speed: speed)
+                        }
+                    case .title(let title):
+                        Task { @MainActor [weak self] in
+                            self?.mutateJob(id: id) { $0.title = title }
+                        }
+                    case .converting:
+                        Task { @MainActor [weak self] in
+                            self?.mutateJob(id: id) {
+                                $0.converting = true
+                                $0.progress = 1.0
+                                $0.speed = nil
+                            }
+                            self?.onMenuBarStateChanged?()
+                        }
+                    case .destination(let dest):
+                        Task { @MainActor [weak self] in
+                            self?.mutateJob(id: id) {
+                                if !$0.destinations.contains(dest) {
+                                    $0.destinations.append(dest)
+                                }
+                            }
+                        }
+                    case .file(let path):
+                        Task { @MainActor [weak self] in
+                            self?.mutateJob(id: id) { $0.file = path }
+                        }
+                    }
+                }
+
+                // Always attempt without browser cookies first so session cookies are only decrypted/sent
+                // when a post actually requires sign-in.
                 do {
                     let files = try Downloader.download(
                         ytdlp: tools.ytdlp,
@@ -430,45 +477,34 @@ public final class DownloadManager {
                         ffmpeg: tools.ffmpeg,
                         deno: tools.deno,
                         resuming: resuming,
-                        stopper: control.stopper
-                    ) { [weak self] event in
-                        switch event {
-                        case .progress(let downloaded, let total, let speed):
-                            guard throttle.shouldEmit() else { return }
-
-                            Task { @MainActor [weak self] in
-                                self?.applyProgress(id: id, downloaded: downloaded, total: total, speed: speed)
-                            }
-                        case .title(let title):
-                            Task { @MainActor [weak self] in
-                                self?.mutateJob(id: id) { $0.title = title }
-                            }
-                        case .converting:
-                            Task { @MainActor [weak self] in
-                                self?.mutateJob(id: id) {
-                                    $0.converting = true
-                                    $0.progress = 1.0
-                                    $0.speed = nil
-                                }
-                                self?.onMenuBarStateChanged?()
-                            }
-                        case .destination(let dest):
-                            Task { @MainActor [weak self] in
-                                self?.mutateJob(id: id) {
-                                    if !$0.destinations.contains(dest) {
-                                        $0.destinations.append(dest)
-                                    }
-                                }
-                            }
-                        case .file(let path):
-                            Task { @MainActor [weak self] in
-                                self?.mutateJob(id: id) { $0.file = path }
-                            }
-                        }
-                    }
+                        useCookies: false,
+                        stopper: control.stopper,
+                        onEvent: onEvent
+                    )
                     downloadResult = .success(files)
                 } catch {
-                    downloadResult = .failure(error)
+                    if currentSettings.cookiesBrowser != .none && control.halt == nil && !control.stopper.isStopped {
+                        do {
+                            let files = try Downloader.download(
+                                ytdlp: tools.ytdlp,
+                                url: url,
+                                platform: platform,
+                                format: format,
+                                settings: currentSettings,
+                                ffmpeg: tools.ffmpeg,
+                                deno: tools.deno,
+                                resuming: resuming,
+                                useCookies: true,
+                                stopper: control.stopper,
+                                onEvent: onEvent
+                            )
+                            downloadResult = .success(files)
+                        } catch let retryErr {
+                            downloadResult = .failure(retryErr)
+                        }
+                    } else {
+                        downloadResult = .failure(error)
+                    }
                 }
             }
 
@@ -565,7 +601,7 @@ public final class DownloadManager {
     private func persistHistory() {
         let snapshot = jobs
         let store = historyStore
-        Task.detached(priority: .background) {
+        historyWriteQueue.async {
             store.save(snapshot)
         }
     }
